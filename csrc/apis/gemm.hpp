@@ -5,6 +5,7 @@
 #if DG_FP8_COMPATIBLE and DG_TENSORMAP_COMPATIBLE
 #include "../jit_kernels/impls/sm90_fp8_gemm_1d1d.hpp"
 #include "../jit_kernels/impls/sm90_fp8_gemm_1d2d.hpp"
+#include "../jit_kernels/impls/sm90_fp8_gemm_1d2d_gather_x.hpp"
 #include "../jit_kernels/impls/sm90_bf16_gemm.hpp"
 #include "../jit_kernels/impls/sm100_fp8_gemm_1d1d.hpp"
 #include "../jit_kernels/impls/sm100_bf16_gemm.hpp"
@@ -559,6 +560,44 @@ static void k_grouped_bf16_gemm_tn_contiguous(const torch::Tensor& a,
 }
 #endif
 
+#if DG_FP8_COMPATIBLE and DG_TENSORMAP_COMPATIBLE
+// Gather-M FP8 GEMM: x rows are gathered from sorted_token_ids before multiplying by b.
+// Intended for MoE forward pass where tokens are scattered in memory.
+static void fp8_gemm_gather_x_nt(
+    const torch::Tensor& x,                 // [num_input_tokens, K] fp8
+    const torch::Tensor& sfa,               // [num_input_tokens, ceil(K/128)] float
+    const torch::Tensor& b,                 // [N, K] fp8 (K-major, NT layout)
+    const torch::Tensor& sfb,               // B scale factors
+    const torch::Tensor& d,                 // [shape_m_padded, N] bf16 output
+    const torch::Tensor& sorted_token_ids,  // [shape_m_padded] int32
+    const uint32_t num_valid_tokens,
+    const uint32_t topk,
+    const std::string& compiled_dims = "nk") {
+
+    DG_HOST_ASSERT(device_runtime->get_arch_major() == 9);
+    DG_HOST_ASSERT(d.scalar_type() == torch::kBFloat16);
+    DG_HOST_ASSERT(x.scalar_type() == torch::kFloat8_e4m3fn);
+    DG_HOST_ASSERT(b.scalar_type() == torch::kFloat8_e4m3fn);
+    DG_HOST_ASSERT(sorted_token_ids.scalar_type() == torch::kInt);
+    check_major_type_cd(d);
+
+    const auto [shape_m, k ] = get_shape<2>(x);
+    const auto [n,        k_] = get_shape<2>(b);
+    const auto [m_out,    n_] = get_shape<2>(d);
+    DG_HOST_ASSERT(k == k_ and n == n_);
+    DG_HOST_ASSERT(sorted_token_ids.size(0) == m_out);
+    DG_HOST_ASSERT(topk >= 1);
+
+    if (m_out == 0 or n == 0 or k == 0) return;
+
+    const auto& major_sfb = get_major_type_ab(sfb);
+    sm90_fp8_gemm_1d2d_gather_x(x, sfa, b, sfb, d, sorted_token_ids,
+                                 num_valid_tokens, topk,
+                                 static_cast<int>(m_out), static_cast<int>(n), static_cast<int>(k),
+                                 major_sfb, compiled_dims);
+}
+#endif
+
 static void cublaslt_gemm_nt(const torch::Tensor& a, const torch::Tensor& b,
                              const torch::Tensor& d, const std::optional<torch::Tensor>& c) {
     // Shape must be `[M, K] @ [N, K].T`
@@ -651,6 +690,13 @@ static void register_apis(pybind11::module_& m) {
           py::arg("ks_tensor"), py::arg("c") = std::nullopt,
           py::arg("recipe") = std::make_tuple(1, 1, 128),
           py::arg("compiled_dims") = "mn");
+    m.def("fp8_gemm_gather_x_nt", &fp8_gemm_gather_x_nt,
+          py::arg("x"), py::arg("sfa"),
+          py::arg("b"), py::arg("sfb"),
+          py::arg("d"),
+          py::arg("sorted_token_ids"), py::arg("num_valid_tokens"),
+          py::arg("topk"),
+          py::arg("compiled_dims") = "nk");
 
     // FP8 GEMM alias names
     m.attr("fp8_gemm_nt") = m.attr("fp8_fp4_gemm_nt");
