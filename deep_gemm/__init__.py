@@ -45,6 +45,7 @@ try:
         m_grouped_fp8_gemm_nt_masked,
         k_grouped_fp8_gemm_nt_contiguous,
         k_grouped_fp8_gemm_tn_contiguous,
+        fp8_gemm_gather_x_nt,
         # BF16 GEMMs
         bf16_gemm_nt, bf16_gemm_nn,
         bf16_gemm_tn, bf16_gemm_tt,
